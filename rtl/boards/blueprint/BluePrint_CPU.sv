@@ -37,6 +37,7 @@ module BluePrint_CPU
 	input   [7:0] p2_controls,    // {3'b111, btn1, left, down, right, up}
 
 	input   [7:0] dipsw_readback,
+	input         grasspin,                 // game-ID variant 1: Grasspin's DIP read-back has d7 forced high
 
 	output  [7:0] sound_cmd,
 	output        sound_cmd_wr,
@@ -57,6 +58,8 @@ module BluePrint_CPU
 
 	output ram_pool_pkg::pram_i_t [4:0] pr_i,
 	input  ram_pool_pkg::pram_o_t [4:0] pr_o,
+	output ram_pool_pkg::pram_i_t [1:0] lb_i,           // sprite line buffers 0 / 1 (pool blocks 6 / 7)
+	input  ram_pool_pkg::pram_o_t [1:0] lb_o,
 
 	input         pause,
 
@@ -258,7 +261,7 @@ wire [7:0] z80_Din = cs_rom                                ? rom_D :
                      (cs_sprite & n_wr)                     ? sprite_cpu_D :
                      (cs_io_c & ~n_rd & (z80_A[1:0] == 2'b00)) ? p1_controls :
                      (cs_io_c & ~n_rd & (z80_A[1:0] == 2'b01)) ? p2_controls :
-                     (cs_io_c & ~n_rd & (z80_A[1:0] == 2'b11)) ? dipsw_readback :
+                     (cs_io_c & ~n_rd & (z80_A[1:0] == 2'b11)) ? (dipsw_readback | {grasspin, 7'd0}) :   // Grasspin: d7 = 1 (its protection check)
                      8'hFF;
 
 assign z80_0_i.ce    = cen_3m5 & ~pause;
@@ -269,7 +272,8 @@ assign z80_0_i.di    = z80_Din;
 reg [7:0] tile_shift0, tile_shift1;
 reg [6:0] tile_color_latch;
 reg       tile_priority_latch;
-reg       prev_bank_bit;
+reg       nbr_bank_bit;                 // bank attribute (colour RAM d6) of the neighbouring column, same row
+reg [9:0] cram_cur_addr;
 reg [4:0] latched_col;
 reg [7:0] pipe_tile0, pipe_tile1;
 reg [6:0] pipe_color;
@@ -298,7 +302,8 @@ always_ff @(posedge clk_40m) begin
 		tile_shift1         <= 8'd0;
 		tile_color_latch    <= 7'd0;
 		tile_priority_latch <= 1'b0;
-		prev_bank_bit       <= 1'b0;
+		nbr_bank_bit        <= 1'b0;
+		cram_cur_addr       <= 10'd0;
 		latched_col         <= 5'd0;
 		pipe_tile0          <= 8'd0;
 		pipe_tile1          <= 8'd0;
@@ -309,8 +314,6 @@ always_ff @(posedge clk_40m) begin
 		if (!visible_line) begin
 			tile_shift0 <= 8'd0;
 			tile_shift1 <= 8'd0;
-			if (v_cnt == 9'd15 && h_cnt == 9'd0)
-				prev_bank_bit <= 1'b0;
 		end else begin
 			case (fine_x)
 
@@ -323,19 +326,27 @@ always_ff @(posedge clk_40m) begin
 					scroll_render_addr  <= 8'd30 - {3'd0, eff_col};
 				end
 
+				// Tile bank: code + 0x100 x gfx_bank when the colour RAM d6 of the neighbouring
+				// memory column in the same row is set: column - 1 (tile_index - 32), or column + 1 when the game's
+				// screen flip is on. The game's flip only: Flip Screen (crt_flip) mirrors the output, not the tile fetch.
 				3'd1: begin
 					begin
 						reg [7:0] scrolled_y;
+						reg [4:0] mem_col;
 						scrolled_y       = eff_y + scroll_render_D;
+						mem_col          = 5'd30 - latched_col;
 						pipe_fine_y      <= scrolled_y[2:0];
-						vram_render_addr <= {(5'd30 - latched_col), scrolled_y[7:3]};
-						cram_render_addr <= {(5'd30 - latched_col), scrolled_y[7:3]};
+						vram_render_addr <= {mem_col, scrolled_y[7:3]};
+						cram_render_addr <= {flip ? (mem_col + 5'd1) : (mem_col - 5'd1), scrolled_y[7:3]};
+						cram_cur_addr    <= {mem_col, scrolled_y[7:3]};
 					end
 					tile_shift0 <= {tile_shift0[6:0], 1'b0};
 					tile_shift1 <= {tile_shift1[6:0], 1'b0};
 				end
 
 				3'd2: begin
+					nbr_bank_bit     <= cram_render_D[6];
+					cram_render_addr <= cram_cur_addr;
 					tile_shift0 <= {tile_shift0[6:0], 1'b0};
 					tile_shift1 <= {tile_shift1[6:0], 1'b0};
 				end
@@ -343,8 +354,7 @@ always_ff @(posedge clk_40m) begin
 				3'd3: begin
 					pipe_color       <= cram_render_D[6:0];
 					pipe_priority    <= cram_render_D[7];
-					tile_render_addr <= {prev_bank_bit & gfx_bank, vram_render_D, pipe_fine_y};
-					prev_bank_bit    <= cram_render_D[6];
+					tile_render_addr <= {nbr_bank_bit & gfx_bank, vram_render_D, pipe_fine_y};
 					tile_shift0      <= {tile_shift0[6:0], 1'b0};
 					tile_shift1      <= {tile_shift1[6:0], 1'b0};
 				end
@@ -381,8 +391,6 @@ wire [4:0] r_tile = pen_rbg[0] ? (tile_intensity ? 5'd24 : 5'd31) : 5'd0;
 wire [4:0] g_tile = pen_rbg[2] ? (tile_intensity ? 5'd24 : 5'd31) : 5'd0;
 wire [4:0] b_tile = pen_rbg[1] ? (tile_intensity ? 5'd24 : 5'd31) : 5'd0;
 
-reg [2:0] linebuf0 [0:255];
-reg [2:0] linebuf1 [0:255];
 reg       linebuf_sel = 1'b0;
 
 always_ff @(posedge clk_40m) begin
@@ -498,26 +506,10 @@ always_ff @(posedge clk_40m) begin
 			end
 
 			SPR_PIXELS: begin
-				begin
-					reg [2:0] bit_pos;
-					reg [2:0] pixel_val;
-					reg [7:0] x_pos;
-					reg [7:0] x_base;
-					bit_pos   = (spr_byte2[6] ^ master_flip) ? spr_pix_cnt : (3'd7 - spr_pix_cnt);
-					pixel_val = {spr_rom_g_lat[bit_pos], spr_rom_b_lat[bit_pos], spr_rom_r_lat[bit_pos]};
-					x_base    = master_flip ? (8'd248 - spr_byte3 - FLIP_SPR_ADJ) : spr_byte3;
-					x_pos     = x_base + {5'd0, spr_pix_cnt} + 8'd0;
-					if (pixel_val != 3'd0) begin
-						if (~linebuf_sel)
-							linebuf1[x_pos] <= pixel_val;
-						else
-							linebuf0[x_pos] <= pixel_val;
-					end
-					if (spr_pix_cnt == 3'd7)
-						spr_state <= SPR_NEXT;
-					else
-						spr_pix_cnt <= spr_pix_cnt + 3'd1;
-				end
+				if (spr_pix_cnt == 3'd7)
+					spr_state <= SPR_NEXT;
+				else
+					spr_pix_cnt <= spr_pix_cnt + 3'd1;
 			end
 
 			SPR_NEXT: begin
@@ -535,16 +527,30 @@ always_ff @(posedge clk_40m) begin
 	end
 end
 
-wire [2:0] sprite_pixel       = linebuf_sel ? linebuf1[h_cnt[7:0] - 8'd3] : linebuf0[h_cnt[7:0] - 8'd3];
+// Sprite line buffers: the back buffer (~linebuf_sel: 1, else 0) is drawn in SPR_PIXELS (transparent pixels skipped);
+// the front buffer is read at h_cnt - 3 on port A and cleared behind the read on port B.
+wire [2:0] spr_bit_pos   = (spr_byte2[6] ^ master_flip) ? spr_pix_cnt : (3'd7 - spr_pix_cnt);
+wire [2:0] spr_pixel_val = {spr_rom_g_lat[spr_bit_pos], spr_rom_b_lat[spr_bit_pos], spr_rom_r_lat[spr_bit_pos]};
+wire [7:0] spr_x_base    = master_flip ? (8'd248 - spr_byte3 - FLIP_SPR_ADJ) : spr_byte3;
+wire [7:0] spr_x_pos     = spr_x_base + {5'd0, spr_pix_cnt};
+wire       spr_draw_we   = reset && (spr_state == SPR_PIXELS) && (spr_pixel_val != 3'd0);
+wire [7:0] lb_rd_addr    = h_cnt[7:0] - 8'd3;
+wire       lb_clear_we   = cen_5m && visible_line;
 
-always_ff @(posedge clk_40m) begin
-    if (cen_5m && visible_line) begin
-        if (linebuf_sel)
-            linebuf1[h_cnt[7:0] - 8'd3] <= 3'd0;
-        else
-            linebuf0[h_cnt[7:0] - 8'd3] <= 3'd0;
-    end
-end
+genvar lb;
+generate
+	for (lb = 0; lb < 2; lb = lb + 1) begin : g_linebuf
+		wire back = (lb == 1) ? ~linebuf_sel : linebuf_sel;
+		assign lb_i[lb].a_addr = 16'(lb_rd_addr);
+		assign lb_i[lb].a_d    = 8'd0;
+		assign lb_i[lb].a_we   = 1'b0;
+		assign lb_i[lb].b_addr = back ? 16'(spr_x_pos) : 16'(lb_rd_addr);
+		assign lb_i[lb].b_d    = back ? {5'd0, spr_pixel_val} : 8'd0;
+		assign lb_i[lb].b_we   = back ? spr_draw_we : lb_clear_we;
+	end
+endgenerate
+
+wire [2:0] sprite_pixel       = linebuf_sel ? lb_o[1].a_q[2:0] : lb_o[0].a_q[2:0];
 
 wire       sprite_transparent = (sprite_pixel == 3'b000);
 
